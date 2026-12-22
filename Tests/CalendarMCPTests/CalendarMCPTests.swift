@@ -1,4 +1,5 @@
 import XCTest
+import EventKit
 @testable import CalendarMCP
 
 final class IntegrationTests: XCTestCase {
@@ -254,4 +255,54 @@ final class CalendarMCPTests: XCTestCase {
         XCTAssertEqual(String(data: message, encoding: .utf8), payload)
     }
     
+}
+
+final class RecurringEventTests: XCTestCase {
+    private var phoenix: Calendar { calendar("America/Phoenix") }
+
+    private func calendar(_ zone: String) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone)!
+        return calendar
+    }
+
+    private func date(_ day: Int, _ hour: Int, month: Int = 3, in calendar: Calendar) -> Date {
+        calendar.date(from: DateComponents(year: 2027, month: month, day: day, hour: hour))!
+    }
+
+    func testSeriesIdentifierDropsOccurrenceSuffix() {
+        XCTAssertEqual(RecurringEvents.seriesIdentifier("ABC:123/RID=700000000"), "ABC:123")
+        XCTAssertEqual(RecurringEvents.seriesIdentifier("ABC:123"), "ABC:123")
+    }
+
+    func testParsesOccurrenceDate() {
+        XCTAssertEqual(RecurringEvents.parseOccurrenceDate("2027-03-01")?.hasTime, false)
+        XCTAssertEqual(RecurringEvents.parseOccurrenceDate("2027-03-01 09:30")?.hasTime, true)
+        XCTAssertNil(RecurringEvents.parseOccurrenceDate("next Monday"))
+    }
+
+    func testMatchesByDayOrByMinute() {
+        let starts = [date(1, 9, in: phoenix), date(1, 15, in: phoenix), date(8, 9, in: phoenix)]
+        XCTAssertEqual(RecurringEvents.matching(starts, wanted: date(1, 0, in: phoenix), hasTime: false, calendar: phoenix), [0, 1])
+        XCTAssertEqual(RecurringEvents.matching(starts, wanted: date(1, 15, in: phoenix), hasTime: true, calendar: phoenix), [1])
+        XCTAssertEqual(RecurringEvents.matching(starts, wanted: date(2, 0, in: phoenix), hasTime: false, calendar: phoenix), [])
+    }
+
+    func testShiftMovesFirstOccurrenceByTheSameAmount() {
+        // The 15th moves from 9:00 to the 16th at 10:00, so the 1st moves to the 2nd at 10:00
+        let moved = RecurringEvents.shift(date(1, 9, in: phoenix), from: date(15, 9, in: phoenix), to: date(16, 10, in: phoenix), calendar: phoenix)
+        XCTAssertEqual(moved, date(2, 10, in: phoenix))
+    }
+
+    func testShiftKeepsWallClockTimeAcrossDaylightSaving() {
+        let denver = calendar("America/Denver")
+        let moved = RecurringEvents.shift(date(1, 9, in: denver), from: date(29, 9, in: denver), to: date(29, 16, in: denver), calendar: denver)
+        XCTAssertEqual(moved, date(1, 16, in: denver))
+    }
+
+    func testSpanMapsToEventKit() {
+        XCTAssertEqual(RecurrenceSpan.this.eventKitSpan, .thisEvent)
+        XCTAssertEqual(RecurrenceSpan.future.eventKitSpan, .futureEvents)
+        XCTAssertEqual(RecurrenceSpan.series.eventKitSpan, .futureEvents)
+    }
 }

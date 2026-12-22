@@ -174,6 +174,7 @@ Get detailed information about a specific event.
 Update an existing calendar event.
 - **Parameters**: 
   - `eventId` (required) - Event identifier
+  - `occurrenceDate`, `span` - see [Repeating events](#repeating-events)
   - `title`, `startDate`, `endDate`, `location`, `notes`, `allDay` (optional)
   - **Recurrence Parameters (optional)**:
     - `recurrenceFrequency` - daily, weekly, monthly, yearly
@@ -187,8 +188,15 @@ Update an existing calendar event.
 
 ### calendar_delete_event
 Delete a calendar event.
-- **Parameters**: `eventId` (required) - Event identifier
+- **Parameters**: `eventId` (required), `occurrenceDate`, `span` - see [Repeating events](#repeating-events)
 - **Returns**: Success confirmation
+
+### Repeating events
+All occurrences of a repeating event share one ID, so update and delete need to know which you mean.
+- `occurrenceDate` - the occurrence's current start (`YYYY-MM-DD`, or `YYYY-MM-DD HH:MM` if there are several that day). List and search show it.
+- `span` - `this` (default), `future` (this and later ones) or `series` (all of them)
+- Without `occurrenceDate`, only `span: series` is accepted on a repeating event.
+- With `series`, new start and end times are read relative to the chosen occurrence (the first, if none is given).
 
 ### calendar_search_events
 Search for events by title, notes, or location.

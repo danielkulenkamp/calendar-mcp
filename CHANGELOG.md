@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Updating or deleting a repeating event no longer always hits the first occurrence
+
+### Changed
+- Update and delete of a repeating event require `occurrenceDate` or `span: series`
+- List results include event IDs
+
 ### Added
 - Initial public release preparation
 - Comprehensive GitHub repository structure
