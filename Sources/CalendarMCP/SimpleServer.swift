@@ -140,7 +140,7 @@ class Server {
                         ],
                         [
                             "name": "calendar_update_event",
-                            "description": "Update an existing calendar event",
+                            "description": "Update an existing calendar event. For a repeating event, say which occurrence with occurrenceDate, or use span 'series' for all of them.",
                             "inputSchema": [
                                 "type": "object",
                                 "properties": [
@@ -157,18 +157,22 @@ class Server {
                                     "recurrenceCount": ["type": "integer", "description": "Maximum number of occurrences (optional)"],
                                     "recurrenceWeekdays": ["type": "array", "items": ["type": "string"], "description": "Days of week for weekly/monthly recurrence: sunday, monday, tuesday, wednesday, thursday, friday, saturday (optional)"],
                                     "recurrenceDaysOfMonth": ["type": "array", "items": ["type": "integer"], "description": "Days of month for monthly/yearly recurrence (1-31, optional)"],
-                                    "recurrenceMonths": ["type": "array", "items": ["type": "integer"], "description": "Months for yearly recurrence (1-12, optional)"]
+                                    "recurrenceMonths": ["type": "array", "items": ["type": "integer"], "description": "Months for yearly recurrence (1-12, optional)"],
+                                    "occurrenceDate": ["type": "string", "description": "Which occurrence of a repeating event: its current start date (YYYY-MM-DD, or YYYY-MM-DD HH:MM if there are several that day). Required for repeating events unless span is 'series'."],
+                                    "span": ["type": "string", "enum": ["this", "future", "series"], "description": "For repeating events: this occurrence only (default), this and all future ones, or the whole series"]
                                 ],
                                 "required": ["eventId"]
                             ]
                         ],
                         [
                             "name": "calendar_delete_event",
-                            "description": "Delete a calendar event",
+                            "description": "Delete a calendar event. For a repeating event, say which occurrence with occurrenceDate, or use span 'series' to delete all of them.",
                             "inputSchema": [
                                 "type": "object",
                                 "properties": [
-                                    "eventId": ["type": "string", "description": "Event identifier"]
+                                    "eventId": ["type": "string", "description": "Event identifier"],
+                                    "occurrenceDate": ["type": "string", "description": "Which occurrence of a repeating event: its current start date (YYYY-MM-DD, or YYYY-MM-DD HH:MM if there are several that day). Required for repeating events unless span is 'series'."],
+                                    "span": ["type": "string", "enum": ["this", "future", "series"], "description": "For repeating events: this occurrence only (default), this and all future ones, or the whole series"]
                                 ],
                                 "required": ["eventId"]
                             ]
@@ -279,8 +283,10 @@ class Server {
         var result = "Found \(events.count) event(s):\n\n"
         for event in events.sorted(by: { $0.startDate < $1.startDate }) {
             result += "• \(event.title ?? "Untitled")\n"
+            result += "  ID: \(event.eventIdentifier ?? "unknown")\n"
             result += "  Start: \(formatDate(event.startDate))\n"
             result += "  End: \(formatDate(event.endDate))\n"
+            result += occurrenceLine(event)
             if let location = event.location {
                 result += "  Location: \(location)\n"
             }
@@ -682,6 +688,71 @@ class Server {
         }
     }
     
+    private func occurrenceLine(_ event: EKEvent) -> String {
+        guard event.hasRecurrenceRules || event.isDetached else { return "" }
+        return "  Repeating: yes (occurrenceDate: \(RecurringEvents.format(event.startDate)))\n"
+    }
+    
+    /// The event a change applies to, and how far the change reaches.
+    private struct EventTarget {
+        /// The occurrence the caller picked. New start and end times are relative to it.
+        let occurrence: EKEvent
+        /// The event to save or remove: the first of the series when the span is `.series`.
+        let event: EKEvent
+        let span: RecurrenceSpan
+        let isRecurring: Bool
+    }
+    
+    private enum TargetResult {
+        case found(EventTarget)
+        case failed(String)
+    }
+    
+    private func findTarget(eventId: String, arguments: [String: Any]) -> TargetResult {
+        var span = RecurrenceSpan.this
+        if let value = arguments["span"] as? String {
+            guard let parsed = RecurrenceSpan(rawValue: value.lowercased()) else {
+                return .failed("Invalid span '\(value)'. Use this, future or series")
+            }
+            span = parsed
+        }
+        
+        // For a repeating event this is always the first occurrence.
+        let seriesId = RecurringEvents.seriesIdentifier(eventId)
+        guard let first = eventStore.event(withIdentifier: seriesId) ?? eventStore.event(withIdentifier: eventId) else {
+            return .failed("Event with ID '\(eventId)' not found")
+        }
+        let isRecurring = first.hasRecurrenceRules || first.isDetached
+        
+        var occurrence = first
+        if let value = arguments["occurrenceDate"] as? String {
+            guard let wanted = RecurringEvents.parseOccurrenceDate(value) else {
+                return .failed("Invalid occurrenceDate. Use YYYY-MM-DD or YYYY-MM-DD HH:MM")
+            }
+            let dayStart = Calendar.current.startOfDay(for: wanted.date)
+            guard let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart) else {
+                return .failed("Invalid occurrenceDate")
+            }
+            let predicate = eventStore.predicateForEvents(withStart: dayStart, end: dayEnd, calendars: [first.calendar])
+            let sameSeries = eventStore.events(matching: predicate).filter {
+                RecurringEvents.seriesIdentifier($0.eventIdentifier ?? "") == seriesId
+            }
+            let matches = RecurringEvents.matching(sameSeries.map { $0.startDate }, wanted: wanted.date, hasTime: wanted.hasTime)
+            guard let index = matches.first else {
+                return .failed("No occurrence of this event starts on \(value)")
+            }
+            if matches.count > 1 {
+                return .failed("More than one occurrence starts on \(value). Use YYYY-MM-DD HH:MM")
+            }
+            occurrence = sameSeries[index]
+        } else if isRecurring && span != .series {
+            return .failed("This is a repeating event. Give occurrenceDate to pick the occurrence, or set span to 'series' to change all of them")
+        }
+        
+        let event = span == .series ? first : occurrence
+        return .found(EventTarget(occurrence: occurrence, event: event, span: span, isRecurring: isRecurring))
+    }
+    
     private func callUpdateEvent(_ arguments: [String: Any]) async -> String {
         // Check calendar access
         if let accessError = await checkCalendarAccess() {
@@ -692,9 +763,12 @@ class Server {
             return "Missing required parameter: eventId"
         }
         
-        guard let event = eventStore.event(withIdentifier: eventId) else {
-            return "Event with ID '\(eventId)' not found"
+        let target: EventTarget
+        switch findTarget(eventId: eventId, arguments: arguments) {
+        case .found(let found): target = found
+        case .failed(let message): return message
         }
+        let event = target.event
         
         // Check if calendar allows modifications
         if !event.calendar.allowsContentModifications {
@@ -709,6 +783,16 @@ class Server {
             hasChanges = true
         }
         
+        if target.isRecurring && target.span == .this && arguments["recurrenceFrequency"] != nil {
+            return "Changing how an event repeats needs span 'future' or 'series'"
+        }
+        
+        // For a whole series, new times are given for the chosen occurrence, so move the first one by the same amount
+        let originalStart: Date = event.startDate
+        let originalEnd: Date = event.endDate
+        let chosenStart: Date = target.occurrence.startDate
+        let chosenEnd: Date = target.occurrence.endDate
+        
         // Update dates if provided
         if let startDateStr = arguments["startDate"] as? String {
             if let allDay = arguments["allDay"] as? Bool {
@@ -717,7 +801,7 @@ class Server {
             }
             
             if let startDate = parseDateTime(startDateStr, allDay: event.isAllDay, isEndDate: false) {
-                event.startDate = startDate
+                event.startDate = RecurringEvents.shift(originalStart, from: chosenStart, to: startDate)
                 hasChanges = true
             } else {
                 return "Invalid start date format. Use YYYY-MM-DD for all-day events or YYYY-MM-DD HH:MM for timed events"
@@ -726,7 +810,7 @@ class Server {
         
         if let endDateStr = arguments["endDate"] as? String {
             if let endDate = parseDateTime(endDateStr, allDay: event.isAllDay, isEndDate: true) {
-                event.endDate = endDate
+                event.endDate = RecurringEvents.shift(originalEnd, from: chosenEnd, to: endDate)
                 hasChanges = true
             } else {
                 return "Invalid end date format. Use YYYY-MM-DD for all-day events or YYYY-MM-DD HH:MM for timed events"
@@ -772,7 +856,7 @@ class Server {
         
         // Save changes
         do {
-            try eventStore.save(event, span: .thisEvent)
+            try eventStore.save(event, span: target.isRecurring ? target.span.eventKitSpan : .thisEvent)
             return "Event '\(event.title ?? "Untitled")' updated successfully"
         } catch {
             return "Failed to update event: \(error.localizedDescription)"
@@ -789,9 +873,12 @@ class Server {
             return "Missing required parameter: eventId"
         }
         
-        guard let event = eventStore.event(withIdentifier: eventId) else {
-            return "Event with ID '\(eventId)' not found"
+        let target: EventTarget
+        switch findTarget(eventId: eventId, arguments: arguments) {
+        case .found(let found): target = found
+        case .failed(let message): return message
         }
+        let event = target.event
         
         // Check if calendar allows modifications
         if !event.calendar.allowsContentModifications {
@@ -802,7 +889,7 @@ class Server {
         
         // Delete event
         do {
-            try eventStore.remove(event, span: .thisEvent)
+            try eventStore.remove(event, span: target.isRecurring ? target.span.eventKitSpan : .thisEvent)
             return "Event '\(eventTitle)' deleted successfully"
         } catch {
             return "Failed to delete event: \(error.localizedDescription)"
@@ -883,6 +970,7 @@ class Server {
             result += "  Start: \(formatDate(event.startDate))\n"
             result += "  End: \(formatDate(event.endDate))\n"
             result += "  Calendar: \(event.calendar.title)\n"
+            result += occurrenceLine(event)
             
             if let location = event.location, !location.isEmpty {
                 result += "  Location: \(location)\n"
@@ -937,6 +1025,61 @@ class Server {
     private func log(_ message: String) {
         fputs("[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n", stderr)
         fflush(stderr)
+    }
+}
+
+enum RecurrenceSpan: String {
+    case this, future, series
+    
+    /// EventKit has no "whole series" span: that is `.futureEvents` on the first occurrence.
+    var eventKitSpan: EKSpan {
+        self == .this ? .thisEvent : .futureEvents
+    }
+}
+
+enum RecurringEvents {
+    /// A changed single occurrence has an identifier like "<series>/RID=<number>".
+    static func seriesIdentifier(_ eventId: String) -> String {
+        eventId.components(separatedBy: "/RID=")[0]
+    }
+    
+    static func parseOccurrenceDate(_ value: String) -> (date: Date, hasTime: Bool)? {
+        if let date = formatter("yyyy-MM-dd HH:mm").date(from: value) {
+            return (date, true)
+        }
+        if let date = formatter("yyyy-MM-dd").date(from: value) {
+            return (date, false)
+        }
+        return nil
+    }
+    
+    static func format(_ date: Date) -> String {
+        formatter("yyyy-MM-dd HH:mm").string(from: date)
+    }
+    
+    /// Indexes of the start dates that fit the requested day, or the exact minute if a time was given.
+    static func matching(_ starts: [Date], wanted: Date, hasTime: Bool, calendar: Calendar = .current) -> [Int] {
+        starts.indices.filter {
+            calendar.isDate(starts[$0], equalTo: wanted, toGranularity: hasTime ? .minute : .day)
+        }
+    }
+    
+    /// Moves `date` by the calendar difference between `old` and `new`, keeping wall-clock time across DST.
+    static func shift(_ date: Date, from old: Date, to new: Date, calendar: Calendar = .current) -> Date {
+        if date == old { return new }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: old), to: calendar.startOfDay(for: new)).day ?? 0
+        let time = calendar.dateComponents([.hour, .minute, .second], from: new)
+        guard let day = calendar.date(byAdding: .day, value: days, to: date) else { return date }
+        let oldTime = calendar.dateComponents([.hour, .minute, .second], from: old)
+        let minutes = ((time.hour ?? 0) - (oldTime.hour ?? 0)) * 60 + (time.minute ?? 0) - (oldTime.minute ?? 0)
+        return calendar.date(byAdding: .minute, value: minutes, to: day) ?? day
+    }
+    
+    private static func formatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        return formatter
     }
 }
 
