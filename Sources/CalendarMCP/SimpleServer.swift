@@ -745,6 +745,9 @@ class Server {
                 return .failed("More than one occurrence starts on \(value). Use YYYY-MM-DD HH:MM")
             }
             occurrence = sameSeries[index]
+        } else if seriesId != eventId, let changed = eventStore.event(withIdentifier: eventId) {
+            // The ID of a changed occurrence already says which one is meant
+            occurrence = changed
         } else if isRecurring && span != .series {
             return .failed("This is a repeating event. Give occurrenceDate to pick the occurrence, or set span to 'series' to change all of them")
         }
